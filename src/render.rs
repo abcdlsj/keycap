@@ -1,13 +1,15 @@
 //! Drawing: keycaps, header and footer.
 //!
 //! Everything is written straight into ratatui's cell buffer so a keycap can be
-//! positioned to the exact cell. The two tricks that make it look like a physical
-//! keyboard rather than a grid of boxes:
+//! positioned to the exact cell. A keycap here is a one-cell outline, not a
+//! filled block: the interior is the same colour as the page, so the keyboard
+//! reads as a drawing of a keyboard instead of a grid of tiles.
 //!
-//!   * quadrant blocks (`▘▝▖▗`) round the corners using the background colour,
-//!     which buys sub-cell resolution the character grid does not have;
-//!   * a pressed key drops a row and turns white, which reads as travel rather
-//!     than a colour swap.
+//!   * the outline, the legend and every other mark on screen share one ink, so
+//!     the shape carries the design and nothing has to be distinguished by hue;
+//!   * a pressed cap fills that interior with the ink and inverts its legend —
+//!     the cap does not move, because an outline that shifts a row reads as a
+//!     glitch rather than as travel.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -19,30 +21,24 @@ use crate::app::{self, App};
 use crate::layout::{self, Class, Geom, Layout, Placed};
 
 pub struct Theme {
+    /// The page, and therefore the inside of every keycap.
     pub panel: Color,
-    pub key: Color,
-    pub key_mod: Color,
-    pub key_accent: Color,
-    pub pressed: Color,
-    pub pressed_text: Color,
-    pub text: Color,
+    /// The one ink: keycap outlines, legends, and the pressed fill.
+    pub ink: Color,
+    /// A legend drawn on top of the pressed fill.
+    pub on_ink: Color,
+    /// Chrome that should stay behind the keyboard.
     pub dim: Color,
-    pub accent: Color,
     pub muted: Color,
     pub warn: Color,
 }
 
 pub const DARK: Theme = Theme {
-    panel: Color::Rgb(8, 8, 8),
-    key: Color::Rgb(40, 40, 40),
-    key_mod: Color::Rgb(54, 54, 54),
-    key_accent: Color::Rgb(68, 68, 68),
-    pressed: Color::Rgb(235, 235, 235),
-    pressed_text: Color::Rgb(8, 8, 8),
-    text: Color::Rgb(214, 214, 214),
-    dim: Color::Rgb(112, 112, 112),
-    accent: Color::Rgb(214, 214, 214),
-    muted: Color::Rgb(112, 112, 112),
+    panel: Color::Rgb(11, 14, 20),
+    ink: Color::Rgb(198, 168, 116),
+    on_ink: Color::Rgb(11, 14, 20),
+    dim: Color::Rgb(120, 110, 88),
+    muted: Color::Rgb(78, 78, 72),
     warn: Color::Rgb(198, 96, 96),
 };
 
@@ -118,7 +114,11 @@ pub fn draw(f: &mut ratatui::Frame, app: &App) {
     let area = f.area();
     let buf = f.buffer_mut();
 
-    paint(buf, area, DARK.panel);
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            put(buf, x, y, " ", DARK.ink, DARK.panel);
+        }
+    }
 
     let (geom, footer_h) = match fit_zones(area, &app.layout) {
         Some(v) => v,
@@ -138,7 +138,7 @@ pub fn draw(f: &mut ratatui::Frame, app: &App) {
     let placed = geom.place(&app.layout);
 
     header(buf, z.header, app);
-    keyboard(buf, z.keyboard, &placed, app);
+    keyboard(buf, &placed, app);
     footer(buf, z.footer, app);
 }
 
@@ -160,31 +160,46 @@ fn too_small(buf: &mut Buffer, area: Rect) {
 // ---------------------------------------------------------------- header
 
 fn header(buf: &mut Buffer, area: Rect, app: &App) {
-    let mut spans = vec![
+    let mut left = vec![
         Span::styled(
             "keycap",
-            Style::new().fg(DARK.text).add_modifier(Modifier::BOLD),
+            Style::new().fg(DARK.ink).add_modifier(Modifier::BOLD),
         ),
         Span::styled("  ", Style::new()),
         Span::styled(app.layout.name, Style::new().fg(DARK.dim)),
-        Span::styled(format!("  {} keys", app.total), Style::new().fg(DARK.muted)),
+        Span::styled(
+            format!(
+                "  {} {}",
+                app.total,
+                if app.total == 1 { "key" } else { "keys" }
+            ),
+            Style::new().fg(DARK.muted),
+        ),
     ];
     if app.unknown > 0 {
-        spans.push(Span::styled(
+        left.push(Span::styled(
             format!("  {} unmapped", app.unknown),
             Style::new().fg(DARK.warn),
         ));
     }
-    spans.push(Span::styled(
-        format!("{:>width$}", "ctrl+c quits", width = area.width as usize),
+    put_line(buf, area.x, area.y, area.width, Line::from(left));
+
+    // Right-aligned on its own, so it can never swallow the left half.
+    let hint = "ctrl+c quits";
+    let hx = area.right().saturating_sub(hint.width() as u16);
+    put_str(
+        buf,
+        hx,
+        area.y,
+        hint.width() as u16,
+        hint,
         Style::new().fg(DARK.muted),
-    ));
-    put_line(buf, area.x, area.y, area.width, Line::from(spans));
+    );
 }
 
 // ---------------------------------------------------------------- keyboard
 
-fn keyboard(buf: &mut Buffer, area: Rect, placed: &[Vec<Placed>], app: &App) {
+fn keyboard(buf: &mut Buffer, placed: &[Vec<Placed>], app: &App) {
     let now = std::time::Instant::now();
     for row in placed {
         for k in row {
@@ -194,115 +209,91 @@ fn keyboard(buf: &mut Buffer, area: Rect, placed: &[Vec<Placed>], app: &App) {
             draw_key(buf, *k, app, now);
         }
     }
-    let _ = area;
 }
 
 fn draw_key(buf: &mut Buffer, k: Placed, app: &App, now: std::time::Instant) {
-    if k.w < 2 || k.h < 1 {
+    if k.spec.class == Class::Spacer {
         return;
     }
+    // An outline needs a border on all four sides plus one cell that can hold a
+    // legend; below that the cap would be a smudge rather than a key.
+    if k.w < 3 || k.h < 3 {
+        return;
+    }
+
     let stat = app.stat(k.spec.id);
-    let decay = stat.map(|s| s.decay(now)).unwrap_or(1.0);
     let pressed = stat.map(|s| s.is_lit(now)).unwrap_or(false);
-
-    // A pressed key drops into the gutter row and loses a row of height.
-    let off = u16::from(pressed);
-    let h = k.h.saturating_sub(off);
-    if h == 0 {
-        return;
-    }
-
-    let base = match k.spec.class {
-        Class::Normal => DARK.key,
-        Class::Modifier => DARK.key_mod,
-        Class::Accent => DARK.key_accent,
-        Class::Spacer => return,
-    };
-    let fill = if pressed {
-        // Fade from the accent back to the resting shade over the flash window.
-        lerp_color(base, DARK.pressed, 1.0 - decay)
-    } else {
-        base
-    };
-    let fg = if pressed {
-        DARK.pressed_text
-    } else {
-        DARK.text
-    };
-
-    let y0 = k.y + off;
+    let decay = stat.map(|s| s.decay(now)).unwrap_or(1.0);
     let r = Rect {
         x: k.x,
-        y: y0,
+        y: k.y,
         width: k.w,
-        height: h,
+        height: k.h,
     };
 
-    paint(buf, r, fill);
-
-    // Rounded corners: the quadrant glyph is drawn in the fill colour over the
-    // panel, which removes a quarter-cell and leaves a soft corner.
-    if k.w >= 5 && h >= 2 {
-        let corners = [
-            (r.x, r.y, "▘"),
-            (r.x + r.width - 1, r.y, "▝"),
-            (r.x, r.y + r.height - 1, "▖"),
-            (r.x + r.width - 1, r.y + r.height - 1, "▗"),
-        ];
-        for (cx, cy, sym) in corners {
-            put(buf, cx, cy, sym, fill, DARK.panel);
+    // The interior is filled only while the key is held, fading out over the
+    // flash window; at rest it is the page colour, which is what makes the cap
+    // read as an outline.
+    let fill = if pressed {
+        lerp_color(DARK.panel, DARK.ink, 1.0 - decay)
+    } else {
+        DARK.panel
+    };
+    for y in r.y + 1..r.y + r.height - 1 {
+        for x in r.x + 1..r.x + r.width - 1 {
+            put(buf, x, y, " ", DARK.ink, fill);
         }
     }
+    frame(buf, r, DARK.ink);
 
-    // Legends: shifted symbol top-left, primary label centred.
-    let sub_row = r.y;
-    let primary_row = r.y + r.height / 2;
-    if let Some(sub) = k.spec.sub
-        && r.width > 3
-    {
-        put_str(
-            buf,
-            r.x + 1,
-            sub_row,
-            r.width - 2,
-            sub,
-            Style::new().fg(DARK.dim),
-        );
-    }
-    let label = truncate(k.spec.label, r.width as usize);
+    // One legend, centred in the interior: horizontally inside the border and
+    // vertically in the middle of the whole cap, which is exact for both 3- and
+    // 4-cell-tall caps.
+    let inner = r.width - 2;
+    let label = truncate(k.spec.label, inner as usize);
     if !label.is_empty() {
         let lw = label.width() as u16;
-        let lx = r.x + r.width.saturating_sub(lw) / 2;
-        let style = if pressed {
-            Style::new().fg(fg).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(fg)
-        };
-        put_str(buf, lx, primary_row, r.width, &label, style);
+        let lx = r.x + 1 + inner.saturating_sub(lw) / 2;
+        let ly = r.y + r.height / 2;
+        let fg = if pressed { DARK.on_ink } else { DARK.ink };
+        put_str(buf, lx, ly, inner, &label, Style::new().fg(fg));
     }
 }
 
+/// A one-cell outline: corners first, then the straight runs between them.
+fn frame(buf: &mut Buffer, r: Rect, fg: Color) {
+    let (x1, y1) = (r.x + r.width - 1, r.y + r.height - 1);
+    for (x, y, sym) in [
+        (r.x, r.y, "┌"),
+        (x1, r.y, "┐"),
+        (r.x, y1, "└"),
+        (x1, y1, "┘"),
+    ] {
+        put(buf, x, y, sym, fg, DARK.panel);
+    }
+    for x in r.x + 1..x1 {
+        put(buf, x, r.y, "─", fg, DARK.panel);
+        put(buf, x, y1, "─", fg, DARK.panel);
+    }
+    for y in r.y + 1..y1 {
+        put(buf, r.x, y, "│", fg, DARK.panel);
+        put(buf, x1, y, "│", fg, DARK.panel);
+    }
+}
+
+/// Clip a legend to the cells a keycap actually has. A legend is a word, so a
+/// clipped `Hom` reads better than an elided `Ho…`.
 fn truncate(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if s.width() <= max {
-        return s.to_string();
-    }
-    if max == 1 {
-        return s.chars().next().map(|c| c.to_string()).unwrap_or_default();
-    }
     let mut out = String::new();
     let mut w = 0usize;
     for c in s.chars() {
         let cw = c.to_string().width();
-        if w + cw > max - 1 {
+        if w + cw > max {
             break;
         }
         out.push(c);
         w += cw;
     }
-    out.push('…');
     out
 }
 
@@ -315,11 +306,11 @@ fn footer(buf: &mut Buffer, area: Rect, app: &App) {
         let label = format!(" {name} ");
         let style = if on {
             Style::new()
-                .fg(DARK.pressed_text)
-                .bg(DARK.accent)
+                .fg(DARK.on_ink)
+                .bg(DARK.ink)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::new().fg(DARK.dim).bg(DARK.key)
+            Style::new().fg(DARK.muted)
         };
         let w = label.width() as u16;
         if x + w > area.right() {
@@ -343,24 +334,16 @@ fn footer(buf: &mut Buffer, area: Rect, app: &App) {
                 if e.id.is_empty() {
                     Style::new().fg(DARK.warn)
                 } else {
-                    Style::new().fg(DARK.text)
+                    Style::new().fg(DARK.dim)
                 },
             ),
-            Span::styled(hex, Style::new().fg(DARK.text)),
+            Span::styled(hex, Style::new().fg(DARK.ink)),
         ];
         put_line(buf, area.x, y, area.width, Line::from(spans));
     }
 }
 
 // ---------------------------------------------------------------- cell helpers
-
-fn paint(buf: &mut Buffer, r: Rect, color: Color) {
-    for y in r.y..r.y.saturating_add(r.height) {
-        for x in r.x..r.x.saturating_add(r.width) {
-            put(buf, x, y, " ", color, color);
-        }
-    }
-}
 
 fn put(buf: &mut Buffer, x: u16, y: u16, sym: &str, fg: Color, bg: Color) {
     if x >= buf.area.width || y >= buf.area.height {
@@ -479,14 +462,26 @@ mod tests {
     fn idle_frame_uses_only_theme_colours() {
         let app = App::new(layout::by_name("60").unwrap());
         let buf = render(&app, 100, 30);
-        let themed = [DARK.panel, DARK.key, DARK.key_mod, DARK.key_accent];
+        // Nothing is filled at rest: every background is the page, so the
+        // keyboard is a drawing rather than a grid of tiles.
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
-                assert!(
-                    themed.contains(&bg_of(&buf, x, y)),
-                    "cell ({x},{y}) has unexpected bg {:?}",
-                    bg_of(&buf, x, y)
-                );
+                assert_eq!(bg_of(&buf, x, y), DARK.panel, "cell ({x},{y}) is filled");
+            }
+        }
+        // Every glyph is drawn in the one ink or a dimmer chrome tone.
+        let inks = [DARK.ink, DARK.dim, DARK.muted, DARK.warn];
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                if c.symbol() != " " {
+                    assert!(
+                        inks.contains(&c.fg),
+                        "cell ({x},{y}) glyph {:?} is {:?}",
+                        c.symbol(),
+                        c.fg
+                    );
+                }
             }
         }
     }
@@ -495,32 +490,51 @@ mod tests {
     fn a_pressed_key_lights_up() {
         let mut app = App::new(layout::by_name("60").unwrap());
         let before = render(&app, 100, 30);
-        let idle = count_bg(&before, DARK.key);
 
         press(&mut app, "k");
         let after = render(&app, 100, 30);
 
-        // A pressed keycap drops a row and turns white, so exactly the interior
-        // of the shrunken cap changes to the pressed shade — minus the four
-        // corners, which the quadrant glyphs erase back to the panel.
+        // A pressed cap fills its interior and inverts the legend; the outline
+        // stays put, so exactly the interior changes colour.
         let k = keycap(&app, 100, 30, "k");
-        let corners = usize::from(k.w >= 5 && k.h > 2) * 4;
-        let want = usize::from(k.w) * usize::from(k.h - 1) - corners;
-        let lit: usize = (0..after.area.height)
+        let want = usize::from(k.w - 2) * usize::from(k.h - 2);
+        let lit = (0..after.area.height)
             .flat_map(|y| (0..after.area.width).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let c = bg_of(&after, x, y);
-                c != DARK.panel && c != bg_of(&before, x, y)
-            })
+            .filter(|&(x, y)| bg_of(&after, x, y) != DARK.panel)
             .count();
         assert_eq!(
             lit, want,
-            "pressed keycap did not light exactly its interior"
+            "pressed keycap did not fill exactly its interior"
         );
-        assert!(
-            count_bg(&after, DARK.key) < idle,
-            "pressed key did not lose its resting shade"
+        assert_eq!(
+            count_bg(&before, DARK.ink),
+            0,
+            "an idle frame should have nothing filled"
         );
+    }
+
+    #[test]
+    fn a_released_key_returns_to_an_outline() {
+        let mut app = App::new(layout::by_name("60").unwrap());
+        press(&mut app, "k");
+        let during = render(&app, 100, 30);
+        // The flash window is what keeps the fill up; once it lapses the cap is
+        // an outline again.
+        while app
+            .stat("k")
+            .is_some_and(|s| s.is_lit(std::time::Instant::now()))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let after = render(&app, 100, 30);
+        let filled = |b: &Buffer| {
+            (0..b.area.height)
+                .flat_map(|y| (0..b.area.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| bg_of(b, x, y) != DARK.panel)
+                .count()
+        };
+        assert!(filled(&during) > 0, "press never filled the cap");
+        assert_eq!(filled(&after), 0, "cap stayed filled after release");
     }
 
     #[test]

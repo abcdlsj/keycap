@@ -22,9 +22,8 @@ pub enum Class {
 #[derive(Clone, Copy, Debug)]
 pub struct KeySpec {
     pub id: KeyId,
+    /// The one legend drawn centred inside the keycap.
     pub label: &'static str,
-    /// Shifted legend, drawn top-left inside the keycap.
-    pub sub: Option<&'static str>,
     /// Width in quarter-units.
     pub width: u16,
     pub class: Class,
@@ -34,7 +33,6 @@ const fn key(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
-        sub: None,
         width,
         class: Class::Normal,
     }
@@ -44,7 +42,6 @@ const fn modkey(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
-        sub: None,
         width,
         class: Class::Modifier,
     }
@@ -54,7 +51,6 @@ const fn acckey(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
-        sub: None,
         width,
         class: Class::Accent,
     }
@@ -64,19 +60,8 @@ const fn spacer(width: u16) -> KeySpec {
     KeySpec {
         id: "",
         label: "",
-        sub: None,
         width,
         class: Class::Spacer,
-    }
-}
-
-const fn shifted(id: KeyId, label: &'static str, sub: &'static str) -> KeySpec {
-    KeySpec {
-        id,
-        label,
-        sub: Some(sub),
-        width: 4,
-        class: Class::Normal,
     }
 }
 
@@ -110,18 +95,17 @@ const LETTERS: [(&str, &str); 26] = [
     ("m", "M"),
 ];
 
-/// (id, legend, shifted legend)
-const NUM_ROW: [(&str, &str, &str); 10] = [
-    ("1", "1", "!"),
-    ("2", "2", "@"),
-    ("3", "3", "#"),
-    ("4", "4", "$"),
-    ("5", "5", "%"),
-    ("6", "6", "^"),
-    ("7", "7", "&"),
-    ("8", "8", "*"),
-    ("9", "9", "("),
-    ("0", "0", ")"),
+const NUM_ROW: [(&str, &str); 10] = [
+    ("1", "1"),
+    ("2", "2"),
+    ("3", "3"),
+    ("4", "4"),
+    ("5", "5"),
+    ("6", "6"),
+    ("7", "7"),
+    ("8", "8"),
+    ("9", "9"),
+    ("0", "0"),
 ];
 
 const FKEYS: [(&str, &str); 12] = [
@@ -170,21 +154,21 @@ impl Layout {
 
 fn base_rows() -> [Vec<KeySpec>; 5] {
     let number = {
-        let mut v = vec![shifted("grave", "`", "~")];
-        v.extend(NUM_ROW.iter().map(|(id, l, s)| shifted(id, l, s)));
-        v.push(shifted("minus", "-", "_"));
-        v.push(shifted("equal", "=", "+"));
-        v.push(acckey("backspace", "Bksp", 8));
+        let mut v = vec![key("grave", "`", 4)];
+        v.extend(NUM_ROW.iter().map(|(id, l)| key(id, l, 4)));
+        v.push(key("minus", "-", 4));
+        v.push(key("equal", "+", 4));
+        v.push(acckey("backspace", "Back", 8));
         v
     };
 
     let qwerty = {
         let mut v = vec![modkey("tab", "Tab", 6)];
         v.extend(letters("QWERTYUIOP"));
-        v.push(shifted("lbracket", "[", "{"));
-        v.push(shifted("rbracket", "]", "}"));
+        v.push(key("lbracket", "{[", 4));
+        v.push(key("rbracket", "}]", 4));
         // Backslash is 1.5u on ANSI, bringing the row to exactly 15u.
-        let mut bs = shifted("backslash", "\\", "|");
+        let mut bs = key("backslash", "|\\", 4);
         bs.width = 6;
         v.push(bs);
         v
@@ -193,18 +177,18 @@ fn base_rows() -> [Vec<KeySpec>; 5] {
     let home = {
         let mut v = vec![modkey("capslock", "Caps", 7)];
         v.extend(letters("ASDFGHJKL"));
-        v.push(shifted("semicolon", ";", ":"));
-        v.push(shifted("quote", "'", "\""));
-        v.push(acckey("enter", "Enter", 9));
+        v.push(key("semicolon", ":;", 4));
+        v.push(key("quote", "\"", 4));
+        v.push(acckey("enter", "Return", 9));
         v
     };
 
     let lower = {
         let mut v = vec![modkey("lshift", "Shift", 9)];
         v.extend(letters("ZXCVBNM"));
-        v.push(shifted("comma", ",", "<"));
-        v.push(shifted("period", ".", ">"));
-        v.push(shifted("slash", "/", "?"));
+        v.push(key("comma", "<", 4));
+        v.push(key("period", ">", 4));
+        v.push(key("slash", "?/", 4));
         v.push(modkey("rshift", "Shift", 11));
         v
     };
@@ -212,12 +196,12 @@ fn base_rows() -> [Vec<KeySpec>; 5] {
     // 1.25*3 + 6.25 space + 1.25*4 = 15u exactly.
     let bottom = vec![
         modkey("lctrl", "Ctrl", 5),
-        modkey("lsuper", "Super", 5),
+        modkey("lsuper", "Sup", 5),
         modkey("lalt", "Alt", 5),
-        acckey("space", "", 25),
+        acckey("space", "Spacebar", 25),
         modkey("ralt", "Alt", 5),
         modkey("fn", "Fn", 5),
-        modkey("rsuper", "Super", 5),
+        modkey("rsuper", "Sup", 5),
         modkey("menu", "Menu", 5),
     ];
 
@@ -386,10 +370,12 @@ pub fn extent(layout: &Layout, uw: u16, uh: u16) -> (u16, u16) {
 }
 
 /// Pick the largest unit size that fits `avail_w` x `avail_h`, preferring taller
-/// keycaps over wider ones (a 4-cell-tall cap is closest to a real one).
+/// keycaps over wider ones. Both axes stop where an outlined cap still holds a
+/// legend: 3 cells wide is a border plus one character, 3 tall is a border plus
+/// one row.
 pub fn fit(layout: &Layout, avail_w: u16, avail_h: u16) -> Option<(u16, u16)> {
-    for uh in [4u16, 3, 2] {
-        for uw in [5u16, 4, 3, 2] {
+    for uh in [5u16, 4, 3] {
+        for uw in [5u16, 4, 3] {
             let (w, h) = extent(layout, uw, uh);
             if w <= avail_w && h <= avail_h {
                 return Some((uw, uh));
