@@ -24,15 +24,26 @@ pub struct KeySpec {
     pub id: KeyId,
     /// The one legend drawn centred inside the keycap.
     pub label: &'static str,
+    /// Legend shown when the cap is too narrow for the full one.
+    pub short: Option<&'static str>,
     /// Width in quarter-units.
     pub width: u16,
     pub class: Class,
+}
+
+impl KeySpec {
+    /// Legend to fall back to when the cap cannot hold the full one.
+    const fn short(mut self, s: &'static str) -> Self {
+        self.short = Some(s);
+        self
+    }
 }
 
 const fn key(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
+        short: None,
         width,
         class: Class::Normal,
     }
@@ -42,6 +53,7 @@ const fn modkey(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
+        short: None,
         width,
         class: Class::Modifier,
     }
@@ -51,6 +63,7 @@ const fn acckey(id: KeyId, label: &'static str, width: u16) -> KeySpec {
     KeySpec {
         id,
         label,
+        short: None,
         width,
         class: Class::Accent,
     }
@@ -60,6 +73,7 @@ const fn spacer(width: u16) -> KeySpec {
     KeySpec {
         id: "",
         label: "",
+        short: None,
         width,
         class: Class::Spacer,
     }
@@ -202,7 +216,7 @@ fn base_rows() -> [Vec<KeySpec>; 5] {
         modkey("ralt", "Alt", 5),
         modkey("fn", "Fn", 5),
         modkey("rsuper", "Sup", 5),
-        modkey("menu", "Menu", 5),
+        modkey("menu", "Menu", 5).short("Mnu"),
     ];
 
     [number, qwerty, home, lower, bottom]
@@ -220,15 +234,16 @@ fn tkl() -> Layout {
     let base = base_rows();
 
     let frow = {
-        let mut v = vec![acckey("esc", "Esc", 4)];
+        let mut v = vec![acckey("esc", "Esc", 5)];
         for (id, label) in FKEYS {
-            v.push(acckey(id, label, 4));
+            // F10-F12 carry one more character than the single digits.
+            let wide = matches!(label, "F10" | "F11" | "F12");
+            v.push(acckey(id, label, if wide { 5 } else { 4 }));
         }
-        // A touch wider than the F-keys so the three long legends still fit.
-        v.push(acckey("prtsc", "PrtSc", 5));
-        v.push(acckey("scrllock", "ScrLk", 5));
-        v.push(acckey("pause", "Pause", 5));
-        v.push(spacer(7));
+        v.push(acckey("prtsc", "PrtSc", 5).short("Prt"));
+        v.push(acckey("scrllock", "ScrLk", 5).short("Scr"));
+        v.push(acckey("pause", "Pause", 5).short("Pau"));
+        v.push(spacer(6));
         v
     };
 
@@ -239,32 +254,32 @@ fn tkl() -> Layout {
             with_nav(
                 base[0].clone(),
                 vec![
-                    key("ins", "Ins", 4),
-                    key("home", "Home", 4),
-                    key("pgup", "PgUp", 4),
+                    key("ins", "Ins", 5),
+                    key("home", "Home", 5),
+                    key("pgup", "PgUp", 5),
                 ],
             ),
             with_nav(
                 base[1].clone(),
                 vec![
-                    key("del", "Del", 4),
-                    key("end", "End", 4),
-                    key("pgdn", "PgDn", 4),
+                    key("del", "Del", 5),
+                    key("end", "End", 5),
+                    key("pgdn", "PgDn", 5),
                 ],
             ),
             with_nav(
                 base[2].clone(),
-                vec![spacer(4), key("up", "↑", 4), spacer(4)],
+                vec![spacer(5), key("up", "↑", 5), spacer(5)],
             ),
             with_nav(
                 base[3].clone(),
                 vec![
-                    key("left", "←", 4),
-                    key("down", "↓", 4),
-                    key("right", "→", 4),
+                    key("left", "←", 5),
+                    key("down", "↓", 5),
+                    key("right", "→", 5),
                 ],
             ),
-            with_nav(base[4].clone(), vec![spacer(12)]),
+            with_nav(base[4].clone(), vec![spacer(15)]),
         ],
     }
 }
@@ -323,21 +338,79 @@ impl Geom {
             .map(|(ri, row)| {
                 let y = self.oy + ri as u16 * (self.uh + GUTTER);
                 let n = row.len() as u16;
-                let total_q: u16 = row.iter().map(|k| k.width).sum();
-                // Cells left for keycaps once the gutters are paid for. They are
-                // handed out in proportion to each key's quarter width with
-                // cumulative rounding, so the row lands exactly on `row_w`.
+                // Cells left for keycaps once the gutters are paid for. Each key
+                // takes its proportional share, and the rounding leftover is
+                // handed out a whole width class at a time: a class either
+                // rounds up or it does not, because a class that mixes reads as
+                // a mistake — a letter key one cell narrower than its neighbour
+                // is a visible defect, while the same cell on a Spacebar is
+                // invisible.
                 let body = row_w.saturating_sub(n.saturating_sub(1) * GUTTER);
+                let total_q: u32 = row.iter().map(|k| u32::from(k.width)).sum::<u32>().max(1);
+                let mut widths: Vec<u16> = row
+                    .iter()
+                    .map(|k| (u32::from(k.width) * u32::from(body) / total_q) as u16)
+                    .collect();
+                let left = u32::from(body) - widths.iter().map(|&w| u32::from(w)).sum::<u32>();
+
+                // Distinct widths, widest first, with the keys that share them.
+                let mut classes: Vec<(u16, Vec<usize>)> = Vec::new();
+                for (i, k) in row.iter().enumerate() {
+                    match classes.iter_mut().find(|(w, _)| *w == k.width) {
+                        Some((_, idx)) => idx.push(i),
+                        None => classes.push((k.width, vec![i])),
+                    }
+                }
+                classes.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+
+                // Round up the subset of classes whose sizes add up to the
+                // leftover, preferring whichever leans hardest on wide keys. A
+                // row holds few enough distinct widths for this to be cheap.
+                let mut pick: Option<Vec<bool>> = None;
+                let mut best = 0u64;
+                for mask in 0u64..(1u64 << classes.len()) {
+                    let (sum, score) = classes
+                        .iter()
+                        .enumerate()
+                        .filter(|(ci, _)| mask >> ci & 1 == 1)
+                        .fold((0u32, 0u64), |(s, sc), (_, (w, idx))| {
+                            (s + idx.len() as u32, sc + u64::from(*w) * idx.len() as u64)
+                        });
+                    if sum == left && (pick.is_none() || score > best) {
+                        best = score;
+                        pick = Some((0..classes.len()).map(|ci| mask >> ci & 1 == 1).collect());
+                    }
+                }
+                match pick {
+                    Some(pick) => {
+                        for (ci, on) in pick.iter().enumerate() {
+                            if *on {
+                                for &i in &classes[ci].1 {
+                                    widths[i] += 1;
+                                }
+                            }
+                        }
+                    }
+                    // No subset adds up exactly, so single cells go out from the
+                    // outside of the row inwards, widest keys first.
+                    None => {
+                        let centre = (row.len() as i32 - 1) / 2;
+                        let mut order: Vec<usize> = (0..row.len()).collect();
+                        order.sort_by_key(|&i| {
+                            (
+                                std::cmp::Reverse(row[i].width),
+                                std::cmp::Reverse((i as i32 - centre).abs()),
+                            )
+                        });
+                        for &i in order.iter().take(left as usize) {
+                            widths[i] += 1;
+                        }
+                    }
+                }
                 let mut x = self.ox;
-                let mut acc: u32 = 0;
-                let mut prev = 0u16;
                 row.iter()
-                    .map(|spec| {
-                        acc += spec.width as u32 * body as u32;
-                        let edge =
-                            ((acc + u32::from(total_q / 2)) / u32::from(total_q.max(1))) as u16;
-                        let w = edge.saturating_sub(prev);
-                        prev = edge;
+                    .zip(&widths)
+                    .map(|(spec, &w)| {
                         let placed = Placed {
                             x,
                             y,

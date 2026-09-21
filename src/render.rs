@@ -89,20 +89,32 @@ fn kb_h(area: Rect, footer_h: u16) -> u16 {
     area.height.saturating_sub(HEADER_H + GAP + GAP + footer_h)
 }
 
+/// The keyboard is capped at this share of the terminal, so it reads as an
+/// object sitting on the page instead of as the page itself. Height is the
+/// binding constraint: a 60% is five rows, so a row taken from the height is a
+/// row taken from every keycap.
+const COMFORT_NUM: u16 = 4;
+const COMFORT_DEN: u16 = 5;
+
 /// Reserve the header, then grow the footer into whatever the keyboard does not
-/// need. The keyboard always gets the keycap size the *smallest* footer allows,
-/// because a 3-cell-tall cap that fits both legends is worth more than extra
-/// history rows.
+/// need. The keyboard gets the largest keycaps that fit inside the comfort
+/// budget — never more than the terminal can hold, so a small window still
+/// draws a keyboard — because a cap that fits both legends is worth more than
+/// extra history rows.
 fn fit_zones(area: Rect, layout: &Layout) -> Option<(Geom, u16)> {
-    let best = layout::fit(layout, area.width, kb_h(area, MIN_FOOTER))?;
+    let room = kb_h(area, MIN_FOOTER);
+    let best = layout::fit(layout, area.width, room)?;
+    let bw = area.width * COMFORT_NUM / COMFORT_DEN;
+    let pick = |f: u16| layout::fit(layout, bw, kb_h(area, f) * COMFORT_NUM / COMFORT_DEN);
+    let (uw, uh) = pick(MIN_FOOTER).unwrap_or(best);
     let footer_h = (MIN_FOOTER..=MAX_FOOTER.min(area.height / 2))
-        .take_while(|&f| layout::fit(layout, area.width, kb_h(area, f)) == Some(best))
+        .take_while(|&f| pick(f) == Some((uw, uh)))
         .last()
         .unwrap_or(MIN_FOOTER);
     Some((
         Geom {
-            uw: best.0,
-            uh: best.1,
+            uw,
+            uh,
             ox: 0,
             oy: 0,
         },
@@ -248,9 +260,14 @@ fn draw_key(buf: &mut Buffer, k: Placed, app: &App, now: std::time::Instant) {
 
     // One legend, centred in the interior: horizontally inside the border and
     // vertically in the middle of the whole cap, which is exact for both 3- and
-    // 4-cell-tall caps.
+    // 4-cell-tall caps. A cap too narrow for the full legend falls back to the
+    // short one before it starts clipping.
     let inner = r.width - 2;
-    let label = truncate(k.spec.label, inner as usize);
+    let label = if k.spec.label.width() as u16 <= inner {
+        k.spec.label.to_string()
+    } else {
+        truncate(k.spec.short.unwrap_or(k.spec.label), inner as usize)
+    };
     if !label.is_empty() {
         let lw = label.width() as u16;
         let lx = r.x + 1 + inner.saturating_sub(lw) / 2;
@@ -570,6 +587,41 @@ mod tests {
                         layout.name,
                         pair[0].spec.id,
                         pair[1].spec.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unit_keys_always_get_the_same_number_of_cells() {
+        // Row stretching rounds each key's share of the available cells. Two
+        // 1u keys sitting next to each other must not disagree about it: a
+        // letter key one cell wider than its neighbour reads as a mistake, not
+        // as a measurement. Wider keys may absorb the rounding — at a tight
+        // unit width there simply are not enough cells to split evenly, which
+        // is why the guarantee stops at 3 cells: `fit` never picks fewer.
+        for layout in [
+            layout::by_name("60").unwrap(),
+            layout::by_name("tkl").unwrap(),
+        ] {
+            for uw in [3u16, 4, 5] {
+                let g = Geom {
+                    uw,
+                    uh: 3,
+                    ox: 0,
+                    oy: 0,
+                };
+                for row in g.place(&layout) {
+                    let cells: Vec<u16> = row
+                        .iter()
+                        .filter(|k| k.spec.width == 4)
+                        .map(|k| k.w)
+                        .collect();
+                    assert!(
+                        cells.windows(2).all(|p| p[0] == p[1]),
+                        "{} uw={uw}: 1u keys got {cells:?}",
+                        layout.name
                     );
                 }
             }
