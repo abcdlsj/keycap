@@ -6,8 +6,8 @@
 //!
 //!   * quadrant blocks (`▘▝▖▗`) round the corners using the background colour,
 //!     which buys sub-cell resolution the character grid does not have;
-//!   * the 1-cell gutter below each keycap is painted as a shadow, and a pressed
-//!     key shifts down into it — that reads as travel instead of a colour swap.
+//!   * a pressed key drops a row and turns white, which reads as travel rather
+//!     than a colour swap.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -27,25 +27,23 @@ pub struct Theme {
     pub pressed_text: Color,
     pub text: Color,
     pub dim: Color,
-    pub shadow: Color,
     pub accent: Color,
     pub muted: Color,
     pub warn: Color,
 }
 
 pub const DARK: Theme = Theme {
-    panel: Color::Rgb(22, 23, 29),
-    key: Color::Rgb(43, 47, 59),
-    key_mod: Color::Rgb(52, 58, 74),
-    key_accent: Color::Rgb(62, 70, 90),
-    pressed: Color::Rgb(125, 211, 252),
-    pressed_text: Color::Rgb(10, 20, 30),
-    text: Color::Rgb(203, 213, 225),
-    dim: Color::Rgb(100, 116, 139),
-    shadow: Color::Rgb(12, 13, 17),
-    accent: Color::Rgb(94, 234, 212),
-    muted: Color::Rgb(100, 116, 139),
-    warn: Color::Rgb(248, 113, 113),
+    panel: Color::Rgb(8, 8, 8),
+    key: Color::Rgb(40, 40, 40),
+    key_mod: Color::Rgb(54, 54, 54),
+    key_accent: Color::Rgb(68, 68, 68),
+    pressed: Color::Rgb(235, 235, 235),
+    pressed_text: Color::Rgb(8, 8, 8),
+    text: Color::Rgb(214, 214, 214),
+    dim: Color::Rgb(112, 112, 112),
+    accent: Color::Rgb(214, 214, 214),
+    muted: Color::Rgb(112, 112, 112),
+    warn: Color::Rgb(198, 96, 96),
 };
 
 const HEADER_H: u16 = 1;
@@ -58,7 +56,14 @@ struct Zones {
 }
 
 fn zones(area: Rect, kb_h: u16, footer_h: u16) -> Zones {
-    let kb_y = area.y + HEADER_H + GAP;
+    let top = area.y + HEADER_H + GAP;
+    // The footer is anchored to the bottom; whatever sits between it and the
+    // header belongs to the keyboard, which is centred there — a keyboard that
+    // stops short of the bottom edge looks broken unless the slack is split.
+    let bottom = area.bottom().saturating_sub(footer_h);
+    let avail = bottom.saturating_sub(top);
+    let kb_h = kb_h.min(avail);
+    let kb_y = top + (avail - kb_h) / 2;
     Zones {
         header: Rect {
             y: area.y,
@@ -70,10 +75,8 @@ fn zones(area: Rect, kb_h: u16, footer_h: u16) -> Zones {
             height: kb_h,
             ..area
         },
-        // Anchored to the bottom: the keyboard cannot always grow to fill the
-        // terminal, and trailing slack below the footer looks like a bug.
         footer: Rect {
-            y: area.bottom() - footer_h,
+            y: bottom,
             height: footer_h,
             ..area
         },
@@ -159,24 +162,21 @@ fn too_small(buf: &mut Buffer, area: Rect) {
 fn header(buf: &mut Buffer, area: Rect, app: &App) {
     let mut spans = vec![
         Span::styled(
-            " keycap ",
-            Style::new().fg(DARK.accent).add_modifier(Modifier::BOLD),
+            "keycap",
+            Style::new().fg(DARK.text).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("· ", Style::new().fg(DARK.muted)),
-        Span::styled(app.layout.name, Style::new().fg(DARK.text)),
-        Span::styled(
-            format!("  ·  {} keys", app.total),
-            Style::new().fg(DARK.muted),
-        ),
+        Span::styled("  ", Style::new()),
+        Span::styled(app.layout.name, Style::new().fg(DARK.dim)),
+        Span::styled(format!("  {} keys", app.total), Style::new().fg(DARK.muted)),
     ];
     if app.unknown > 0 {
         spans.push(Span::styled(
-            format!("  ·  {} unmapped", app.unknown),
+            format!("  {} unmapped", app.unknown),
             Style::new().fg(DARK.warn),
         ));
     }
     spans.push(Span::styled(
-        "  ·  ctrl+c quits",
+        format!("{:>width$}", "ctrl+c quits", width = area.width as usize),
         Style::new().fg(DARK.muted),
     ));
     put_line(buf, area.x, area.y, area.width, Line::from(spans));
@@ -205,7 +205,7 @@ fn draw_key(buf: &mut Buffer, k: Placed, app: &App, now: std::time::Instant) {
     let decay = stat.map(|s| s.decay(now)).unwrap_or(1.0);
     let pressed = stat.map(|s| s.is_lit(now)).unwrap_or(false);
 
-    // A pressed key sinks into the gutter row that normally carries its shadow.
+    // A pressed key drops into the gutter row and loses a row of height.
     let off = u16::from(pressed);
     let h = k.h.saturating_sub(off);
     if h == 0 {
@@ -254,14 +254,6 @@ fn draw_key(buf: &mut Buffer, k: Placed, app: &App, now: std::time::Instant) {
         }
     }
 
-    // Shadow lives in the gutter row; a pressed key consumes it.
-    if !pressed {
-        let sy = k.y + k.h;
-        for col in 0..k.w {
-            put(buf, k.x + col, sy, " ", DARK.shadow, DARK.shadow);
-        }
-    }
-
     // Legends: shifted symbol top-left, primary label centred.
     let sub_row = r.y;
     let primary_row = r.y + r.height / 2;
@@ -287,27 +279,6 @@ fn draw_key(buf: &mut Buffer, k: Placed, app: &App, now: std::time::Instant) {
             Style::new().fg(fg)
         };
         put_str(buf, lx, primary_row, r.width, &label, style);
-    }
-
-    // Press count badge on the keycap's bottom-left, once it has history.
-    if let Some(s) = stat
-        && s.count > 1
-        && r.width >= 5
-        && r.height >= 3
-    {
-        let badge = if s.count > 99 {
-            "99+".to_string()
-        } else {
-            s.count.to_string()
-        };
-        put_str(
-            buf,
-            r.x + 1,
-            r.y + r.height - 1,
-            r.width - 2,
-            &badge,
-            Style::new().fg(DARK.dim),
-        );
     }
 }
 
@@ -357,17 +328,6 @@ fn footer(buf: &mut Buffer, area: Rect, app: &App) {
         put_str(buf, x, area.y, w, &label, style);
         x += w + 1;
     }
-    if x + 22 < area.right() {
-        put_str(
-            buf,
-            x + 1,
-            area.y,
-            area.right().saturating_sub(x + 1),
-            "modifiers are inferred from the key itself",
-            Style::new().fg(DARK.muted),
-        );
-    }
-
     let rows = area.height.saturating_sub(1) as usize;
     for (i, e) in app.history.iter().take(rows).enumerate() {
         let y = area.y + 1 + i as u16;
@@ -386,7 +346,7 @@ fn footer(buf: &mut Buffer, area: Rect, app: &App) {
                     Style::new().fg(DARK.text)
                 },
             ),
-            Span::styled(hex, Style::new().fg(DARK.accent)),
+            Span::styled(hex, Style::new().fg(DARK.text)),
         ];
         put_line(buf, area.x, y, area.width, Line::from(spans));
     }
@@ -519,13 +479,7 @@ mod tests {
     fn idle_frame_uses_only_theme_colours() {
         let app = App::new(layout::by_name("60").unwrap());
         let buf = render(&app, 100, 30);
-        let themed = [
-            DARK.panel,
-            DARK.key,
-            DARK.key_mod,
-            DARK.key_accent,
-            DARK.shadow,
-        ];
+        let themed = [DARK.panel, DARK.key, DARK.key_mod, DARK.key_accent];
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
                 assert!(
@@ -546,16 +500,17 @@ mod tests {
         press(&mut app, "k");
         let after = render(&app, 100, 30);
 
-        // A pressed keycap sinks into its shadow gutter and loses a row, and its
-        // four corner cells are erased to the panel — so exactly the interior of
-        // the shrunken cap changes to the pressed shade.
+        // A pressed keycap drops a row and turns white, so exactly the interior
+        // of the shrunken cap changes to the pressed shade — minus the four
+        // corners, which the quadrant glyphs erase back to the panel.
         let k = keycap(&app, 100, 30, "k");
-        let want = usize::from(k.w - 2) * usize::from(k.h - 1);
+        let corners = usize::from(k.w >= 5 && k.h > 2) * 4;
+        let want = usize::from(k.w) * usize::from(k.h - 1) - corners;
         let lit: usize = (0..after.area.height)
             .flat_map(|y| (0..after.area.width).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let c = bg_of(&after, x, y);
-                c != DARK.panel && c != DARK.shadow && c != bg_of(&before, x, y)
+                c != DARK.panel && c != bg_of(&before, x, y)
             })
             .count();
         assert_eq!(

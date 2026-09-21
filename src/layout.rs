@@ -386,9 +386,9 @@ pub fn extent(layout: &Layout, uw: u16, uh: u16) -> (u16, u16) {
 }
 
 /// Pick the largest unit size that fits `avail_w` x `avail_h`, preferring taller
-/// keycaps over wider ones (a 3-cell-tall cap fits two legends).
+/// keycaps over wider ones (a 4-cell-tall cap is closest to a real one).
 pub fn fit(layout: &Layout, avail_w: u16, avail_h: u16) -> Option<(u16, u16)> {
-    for uh in [3u16, 2] {
+    for uh in [4u16, 3, 2] {
         for uw in [5u16, 4, 3, 2] {
             let (w, h) = extent(layout, uw, uh);
             if w <= avail_w && h <= avail_h {

@@ -59,7 +59,7 @@ pub struct App {
 }
 
 /// Events kept in the footer history, newest first.
-pub const HISTORY_LEN: usize = 6;
+pub const HISTORY_LEN: usize = 4;
 
 impl App {
     pub fn new(layout: Layout) -> Self {
