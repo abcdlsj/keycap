@@ -1,8 +1,8 @@
-//! Terminal input: raw byte capture and escape-sequence decoding.
+//! Terminal raw byte capture, Kitty Keyboard Protocol (press/repeat/release),
+//! SGR mouse parsing, and legacy escape sequence decoding.
 //!
-//! We own the reader instead of going through crossterm's event parser, because a
-//! keyboard tester has to show the *actual bytes* the keyboard sent — a
-//! pre-parsed `KeyEvent` throws that away.
+//! Reads directly from `/dev/tty` so the signal inspector always displays the
+//! exact wire bytes produced by the terminal.
 
 use std::fs::File;
 use std::io::Read;
@@ -10,11 +10,10 @@ use std::os::unix::io::AsRawFd;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-/// A lone ESC that has not been followed by anything yet is treated as the Escape
-/// key after this long.
-const ESC_TIMEOUT: Duration = Duration::from_millis(40);
-/// Give up on a half-finished sequence after this long and show it as raw bytes.
-const SEQ_TIMEOUT: Duration = Duration::from_millis(250);
+use crate::graphics::GraphicsProto;
+
+const ESC_TIMEOUT: Duration = Duration::from_millis(35);
+const SEQ_TIMEOUT: Duration = Duration::from_millis(220);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Mods {
@@ -22,10 +21,10 @@ pub struct Mods {
     pub alt: bool,
     pub ctrl: bool,
     pub super_: bool,
+    pub caps_lock: Option<bool>,
 }
 
 impl Mods {
-    /// Short human-readable form, e.g. `ctrl+shift+`.
     pub fn prefix(&self) -> String {
         let mut s = String::new();
         if self.ctrl {
@@ -44,14 +43,43 @@ impl Mods {
     }
 }
 
-pub enum Event {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction {
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SignalSource {
+    Kitty,
+    Legacy,
+    Hid,
+    Mouse,
+}
+
+#[derive(Clone, Debug)]
+pub enum InputEvent {
     Key {
         id: &'static str,
+        action: KeyAction,
         mods: Mods,
         bytes: Vec<u8>,
+        source: SignalSource,
+        at: Instant,
     },
-    /// Bytes we could not attribute to any key — still worth showing.
-    Unknown(Vec<u8>),
+    Unknown {
+        bytes: Vec<u8>,
+        at: Instant,
+    },
+    KittySupported(u32),
+    GraphicsSupported(GraphicsProto),
+    HidStatus(Result<&'static str, String>),
+    MouseDown {
+        col: u16,
+        row: u16,
+    },
+    MouseUp,
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -65,11 +93,8 @@ pub fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------- decoder
 
 enum Step {
-    /// A complete event was produced.
     Done(usize),
-    /// Need more bytes before we can decide.
     More,
-    /// Not a sequence we understand; drop this many bytes as unknown.
     Junk(usize),
 }
 
@@ -81,19 +106,19 @@ pub struct Decoder {
 impl Decoder {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(64),
+            buf: Vec::with_capacity(128),
             pending_since: None,
         }
     }
 
-    pub fn feed(&mut self, data: &[u8], tx: &Sender<Event>) {
+    pub fn feed(&mut self, data: &[u8], tx: &Sender<InputEvent>) {
         self.buf.extend_from_slice(data);
         self.drain(tx, Instant::now());
     }
 
-    /// Called on every loop tick so a lone ESC is not stuck forever.
-    pub fn tick(&mut self, tx: &Sender<Event>) {
-        self.drain(tx, Instant::now());
+    pub fn tick(&mut self, tx: &Sender<InputEvent>) {
+        let now = Instant::now();
+        self.drain(tx, now);
         if self.buf.is_empty() {
             self.pending_since = None;
             return;
@@ -101,33 +126,34 @@ impl Decoder {
         let since = match self.pending_since {
             Some(t) => t,
             None => {
-                self.pending_since = Some(Instant::now());
+                self.pending_since = Some(now);
                 return;
             }
         };
-        // Only a bare ESC is worth flushing on a timer; anything else is a
-        // truncated sequence that eventually becomes "unknown".
         if self.buf.len() == 1 && self.buf[0] == 0x1b && since.elapsed() >= ESC_TIMEOUT {
-            self.emit(
-                Event::Key {
-                    id: "esc",
-                    mods: Mods::default(),
-                    bytes: vec![0x1b],
-                },
-                tx,
-            );
+            let _ = tx.send(InputEvent::Key {
+                id: "esc",
+                action: KeyAction::Press,
+                mods: Mods::default(),
+                bytes: vec![0x1b],
+                source: SignalSource::Legacy,
+                at: now,
+            });
             self.buf.clear();
             self.pending_since = None;
         } else if since.elapsed() >= SEQ_TIMEOUT {
             let junk = std::mem::take(&mut self.buf);
             self.pending_since = None;
             if !junk.is_empty() {
-                self.emit(Event::Unknown(junk), tx);
+                let _ = tx.send(InputEvent::Unknown {
+                    bytes: junk,
+                    at: now,
+                });
             }
         }
     }
 
-    fn drain(&mut self, tx: &Sender<Event>, now: Instant) {
+    fn drain(&mut self, tx: &Sender<InputEvent>, now: Instant) {
         loop {
             if self.buf.is_empty() {
                 self.pending_since = None;
@@ -137,7 +163,9 @@ impl Decoder {
                 Step::Done(n) => {
                     let bytes: Vec<u8> = self.buf.drain(..n).collect();
                     self.pending_since = None;
-                    self.emit(classify(&bytes), tx);
+                    if let Some(ev) = decode_sequence(&bytes, now) {
+                        let _ = tx.send(ev);
+                    }
                 }
                 Step::More => {
                     if self.pending_since.is_none() {
@@ -148,13 +176,15 @@ impl Decoder {
                 Step::Junk(n) => {
                     let junk: Vec<u8> = self.buf.drain(..n).collect();
                     self.pending_since = None;
-                    self.emit(Event::Unknown(junk), tx);
+                    let _ = tx.send(InputEvent::Unknown {
+                        bytes: junk,
+                        at: now,
+                    });
                 }
             }
         }
     }
 
-    /// Decide what the buffer currently holds.
     fn step(&self) -> Step {
         let b = &self.buf;
         if b[0] != 0x1b {
@@ -168,7 +198,6 @@ impl Decoder {
             return Step::More;
         }
         match b[1] {
-            // SS3: ESC O <final>
             b'O' => {
                 if b.len() < 3 {
                     Step::More
@@ -176,20 +205,17 @@ impl Decoder {
                     Step::Done(3)
                 }
             }
-            // CSI: ESC [ <params> <final 0x40..=0x7e>
             b'[' => match (2..b.len()).find(|&i| (0x40..=0x7e).contains(&b[i])) {
                 Some(i) => Step::Done(i + 1),
-                None if b.len() > 24 => Step::Junk(b.len()),
+                None if b.len() > 48 => Step::Junk(b.len()),
                 None => Step::More,
             },
-            // String terminator sequences (OSC/DCS/APC/PM/SOS) end at BEL or ST.
             b']' | b'P' | b'X' | b'^' | b'_' => match find_string_end(b) {
                 Some(i) => Step::Done(i),
-                None if b.len() > 64 => Step::Junk(b.len()),
+                None if b.len() > 128 => Step::Junk(b.len()),
                 None => Step::More,
             },
             0x1b => Step::Done(1),
-            // ESC + one more key: that is Alt.
             c if c >= 0x80 => {
                 let n = 1 + utf8_len(c);
                 if b.len() < n {
@@ -200,10 +226,6 @@ impl Decoder {
             }
             _ => Step::Done(2),
         }
-    }
-
-    fn emit(&self, ev: Event, tx: &Sender<Event>) {
-        let _ = tx.send(ev);
     }
 }
 
@@ -225,42 +247,280 @@ fn find_string_end(b: &[u8]) -> Option<usize> {
 
 // ---------------------------------------------------------------- classification
 
-fn classify(raw: &[u8]) -> Event {
-    let (id, mods) = interpret(raw);
-    match id {
-        Some(id) => Event::Key {
-            id,
-            mods,
-            bytes: raw.to_vec(),
-        },
-        None => Event::Unknown(raw.to_vec()),
-    }
-}
-
-fn interpret(raw: &[u8]) -> (Option<&'static str>, Mods) {
+pub fn decode_sequence(raw: &[u8], at: Instant) -> Option<InputEvent> {
     if raw.is_empty() {
-        return (None, Mods::default());
+        return None;
     }
     if raw[0] != 0x1b {
-        return plain(raw);
+        let (id, mods) = plain(raw);
+        return Some(match id {
+            Some(id) => InputEvent::Key {
+                id,
+                action: KeyAction::Press,
+                mods,
+                bytes: raw.to_vec(),
+                source: SignalSource::Legacy,
+                at,
+            },
+            None => InputEvent::Unknown {
+                bytes: raw.to_vec(),
+                at,
+            },
+        });
     }
     if raw.len() == 1 {
-        return (Some("esc"), Mods::default());
+        return Some(InputEvent::Key {
+            id: "esc",
+            action: KeyAction::Press,
+            mods: Mods::default(),
+            bytes: raw.to_vec(),
+            source: SignalSource::Legacy,
+            at,
+        });
     }
     match raw[1] {
-        b'O' => ss3(raw[2], Mods::default()),
-        b'[' => csi(raw),
-        b']' | b'P' | b'X' | b'^' | b'_' => (None, Mods::default()),
+        b'O' => {
+            let (id, mods) = ss3(raw[2]);
+            Some(match id {
+                Some(id) => InputEvent::Key {
+                    id,
+                    action: KeyAction::Press,
+                    mods,
+                    bytes: raw.to_vec(),
+                    source: SignalSource::Legacy,
+                    at,
+                },
+                None => InputEvent::Unknown {
+                    bytes: raw.to_vec(),
+                    at,
+                },
+            })
+        }
+        b'[' => decode_csi(raw, at),
+        b'_' => decode_apc(raw),
+        b']' | b'P' | b'X' | b'^' => None,
         _ => {
-            // Alt+key
-            let mut m = Mods {
+            let mut mods = Mods {
                 alt: true,
                 ..Default::default()
             };
             let (id, extra) = plain(&raw[1..]);
-            merge(&mut m, extra);
-            (id, m)
+            merge(&mut mods, extra);
+            Some(match id {
+                Some(id) => InputEvent::Key {
+                    id,
+                    action: KeyAction::Press,
+                    mods,
+                    bytes: raw.to_vec(),
+                    source: SignalSource::Legacy,
+                    at,
+                },
+                None => InputEvent::Unknown {
+                    bytes: raw.to_vec(),
+                    at,
+                },
+            })
         }
+    }
+}
+
+fn decode_apc(raw: &[u8]) -> Option<InputEvent> {
+    // Kitty graphics capability reply: ESC _ G i=31;OK ESC \
+    if raw.starts_with(b"\x1b_G") && raw.windows(2).any(|w| w == b"OK") {
+        return Some(InputEvent::GraphicsSupported(GraphicsProto::Kitty));
+    }
+    None
+}
+
+fn decode_csi(raw: &[u8], at: Instant) -> Option<InputEvent> {
+    let params = &raw[2..raw.len() - 1];
+    let final_byte = raw[raw.len() - 1];
+
+    // SGR mouse: ESC [ < btn ; col ; row M/m
+    if params.starts_with(b"<") && matches!(final_byte, b'M' | b'm') {
+        return decode_sgr_mouse(&params[1..], final_byte);
+    }
+
+    // Kitty protocol capability query reply: ESC [ ? flags u
+    if params.starts_with(b"?") && final_byte == b'u' {
+        let flags = std::str::from_utf8(&params[1..])
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        return Some(InputEvent::KittySupported(flags));
+    }
+
+    // Ignore focus-in / focus-out / device attributes reports.
+    if matches!(final_byte, b'I' | b'O' | b'c') && params.is_empty()
+        || params.starts_with(b"?") && final_byte == b'c'
+    {
+        return None;
+    }
+
+    let parts: Vec<&[u8]> = params.split(|&b| b == b';').collect();
+    let p0 = parse_subparams(parts.first().copied().unwrap_or(&[]));
+    let p1 = parse_subparams(parts.get(1).copied().unwrap_or(&[]));
+
+    let (mods, action, has_event_type) = decode_mods_and_action(&p1);
+    let source = if final_byte == b'u' || has_event_type {
+        SignalSource::Kitty
+    } else {
+        SignalSource::Legacy
+    };
+
+    let id = match final_byte {
+        b'A' => Some("up"),
+        b'B' => Some("down"),
+        b'C' => Some("right"),
+        b'D' => Some("left"),
+        b'H' => Some("home"),
+        b'F' => Some("end"),
+        b'P' => Some("f1"),
+        b'Q' => Some("f2"),
+        b'R' => Some("f3"),
+        b'S' => Some("f4"),
+        b'Z' => {
+            let mut m = mods;
+            m.shift = true;
+            return Some(InputEvent::Key {
+                id: "tab",
+                action,
+                mods: m,
+                bytes: raw.to_vec(),
+                source,
+                at,
+            });
+        }
+        b'~' => tilde_key(p0.first().copied().flatten()),
+        b'u' => kitty_key(&p0),
+        _ => None,
+    };
+
+    Some(match id {
+        Some(id) => InputEvent::Key {
+            id,
+            action,
+            mods,
+            bytes: raw.to_vec(),
+            source,
+            at,
+        },
+        None => InputEvent::Unknown {
+            bytes: raw.to_vec(),
+            at,
+        },
+    })
+}
+
+fn decode_sgr_mouse(params: &[u8], final_byte: u8) -> Option<InputEvent> {
+    let mut iter = params.split(|&b| b == b';').map(|s| {
+        std::str::from_utf8(s)
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+    });
+    let btn = iter.next().flatten()?;
+    let col = iter.next().flatten()?.saturating_sub(1);
+    let row = iter.next().flatten()?.saturating_sub(1);
+
+    // Only react to left-button press/release (ignore motion bit 32 & wheel bit 64).
+    if btn & 96 != 0 {
+        return None;
+    }
+    if btn & 3 != 0 {
+        return None;
+    }
+    if final_byte == b'M' {
+        Some(InputEvent::MouseDown { col, row })
+    } else {
+        Some(InputEvent::MouseUp)
+    }
+}
+
+fn parse_subparams(field: &[u8]) -> Vec<Option<u32>> {
+    if field.is_empty() {
+        return Vec::new();
+    }
+    field
+        .split(|&b| b == b':')
+        .map(|sub| std::str::from_utf8(sub).ok()?.parse::<u32>().ok())
+        .collect()
+}
+
+fn decode_mods_and_action(p1: &[Option<u32>]) -> (Mods, KeyAction, bool) {
+    let mut mods = Mods::default();
+    if let Some(v) = p1.first().copied().flatten() {
+        let bits = v.saturating_sub(1);
+        mods.shift = bits & 1 != 0;
+        mods.alt = bits & 2 != 0;
+        mods.ctrl = bits & 4 != 0;
+        mods.super_ = bits & 8 != 0;
+        // Kitty protocol reports Caps Lock state on bit 6 (value 64).
+        if v > 0 {
+            mods.caps_lock = Some(bits & 64 != 0);
+        }
+    }
+    let (action, has_ev) = match p1.get(1).copied().flatten() {
+        Some(2) => (KeyAction::Repeat, true),
+        Some(3) => (KeyAction::Release, true),
+        Some(1) => (KeyAction::Press, true),
+        _ => (KeyAction::Press, false),
+    };
+    (mods, action, has_ev)
+}
+
+fn kitty_key(p0: &[Option<u32>]) -> Option<&'static str> {
+    let primary = p0.first().copied().flatten()?;
+    if let Some(id) = kitty_code_to_id(primary) {
+        return Some(id);
+    }
+    // Fall back to base-layout key (sub-param 2) when Option/IME changed the primary codepoint.
+    if let Some(base) = p0.get(2).copied().flatten()
+        && let Some(id) = kitty_code_to_id(base)
+    {
+        return Some(id);
+    }
+    None
+}
+
+fn kitty_code_to_id(code: u32) -> Option<&'static str> {
+    match code {
+        9 => Some("tab"),
+        13 => Some("enter"),
+        27 => Some("esc"),
+        32 => Some("space"),
+        127 => Some("backspace"),
+        c if (33..=126).contains(&c) => ascii_key(c as u8 as char),
+        // Kitty PUA functional & modifier key codes.
+        57344 => Some("esc"),
+        57345 => Some("esc"),
+        57346 => Some("enter"),
+        57347 => Some("tab"),
+        57348 => Some("backspace"),
+        57349 => Some("ins"),
+        57350 => Some("del"),
+        57351 => Some("left"),
+        57352 => Some("right"),
+        57353 => Some("up"),
+        57354 => Some("down"),
+        57355 => Some("pgup"),
+        57356 => Some("pgdn"),
+        57357 => Some("home"),
+        57358 => Some("capslock"),
+        57359 => Some("scrllock"),
+        57360 => Some("numlock"),
+        57361 => Some("prtsc"),
+        57362 => Some("pause"),
+        57363 => Some("menu"),
+        // Standalone modifiers (Kitty Keyboard Protocol spec)
+        57441 => Some("lshift"),
+        57442 => Some("lctrl"),
+        57443 => Some("lalt"),
+        57444 => Some("lsuper"),
+        57447 => Some("rshift"),
+        57448 => Some("rctrl"),
+        57449 => Some("ralt"),
+        57450 => Some("rsuper"),
+        _ => None,
     }
 }
 
@@ -278,7 +538,7 @@ fn plain(raw: &[u8]) -> (Option<&'static str>, Mods) {
         }
         0x01..=0x1a => {
             m.ctrl = true;
-            ctrl_letter(b)
+            LETTER_IDS.get((b - 1) as usize).copied()
         }
         0x1c => {
             m.ctrl = true;
@@ -304,21 +564,18 @@ fn plain(raw: &[u8]) -> (Option<&'static str>, Mods) {
             ascii_key(c)
         }
         _ => match std::str::from_utf8(raw) {
-            Ok(s) => unicode_key(s, &mut m),
-            Err(_) => None,
+            Ok("↑") => Some("up"),
+            Ok("↓") => Some("down"),
+            Ok("←") => Some("left"),
+            Ok("→") => Some("right"),
+            _ => None,
         },
     };
     (id, m)
 }
 
-/// True when this character is only reachable through Shift on a US layout.
 fn needs_shift(c: char) -> bool {
     c.is_ascii_uppercase() || "!@#$%^&*()_+{}|:\"<>?~".contains(c)
-}
-
-/// Ctrl+A arrives as byte 0x01, so the byte value is the letter index plus one.
-fn ctrl_letter(b: u8) -> Option<&'static str> {
-    LETTER_IDS.get((b - 1) as usize).copied()
 }
 
 const LETTER_IDS: [&str; 26] = [
@@ -326,58 +583,39 @@ const LETTER_IDS: [&str; 26] = [
     "t", "u", "v", "w", "x", "y", "z",
 ];
 
-fn ascii_key(c: char) -> Option<&'static str> {
+const NUM_IDS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+pub fn ascii_key(c: char) -> Option<&'static str> {
     match c {
         'a'..='z' => LETTER_IDS.get((c as u8 - b'a') as usize).copied(),
         'A'..='Z' => LETTER_IDS.get((c as u8 - b'A') as usize).copied(),
         '0'..='9' => NUM_IDS.get((c as u8 - b'0') as usize).copied(),
-        _ => SYMBOL_IDS
-            .iter()
-            .find(|(ch, _)| *ch == c)
-            .map(|(_, id)| *id),
-    }
-}
-
-const NUM_IDS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
-
-/// Shifted symbols map back onto the unshifted key they live on.
-const SYMBOL_IDS: [(char, &str); 21] = [
-    ('`', "grave"),
-    ('-', "minus"),
-    ('=', "equal"),
-    ('[', "lbracket"),
-    (']', "rbracket"),
-    ('\\', "backslash"),
-    (';', "semicolon"),
-    ('\'', "quote"),
-    (',', "comma"),
-    ('.', "period"),
-    ('/', "slash"),
-    ('!', "1"),
-    ('@', "2"),
-    ('#', "3"),
-    ('$', "4"),
-    ('%', "5"),
-    ('^', "6"),
-    ('&', "7"),
-    ('*', "8"),
-    ('(', "9"),
-    (')', "0"),
-];
-
-/// Non-ASCII characters that still belong to a key on this layout.
-fn unicode_key(s: &str, m: &mut Mods) -> Option<&'static str> {
-    let _ = m;
-    match s {
-        "↑" => Some("up"),
-        "↓" => Some("down"),
-        "←" => Some("left"),
-        "→" => Some("right"),
+        '`' | '~' => Some("grave"),
+        '-' | '_' => Some("minus"),
+        '=' | '+' => Some("equal"),
+        '[' | '{' => Some("lbracket"),
+        ']' | '}' => Some("rbracket"),
+        '\\' | '|' => Some("backslash"),
+        ';' | ':' => Some("semicolon"),
+        '\'' | '"' => Some("quote"),
+        ',' | '<' => Some("comma"),
+        '.' | '>' => Some("period"),
+        '/' | '?' => Some("slash"),
+        '!' => Some("1"),
+        '@' => Some("2"),
+        '#' => Some("3"),
+        '$' => Some("4"),
+        '%' => Some("5"),
+        '^' => Some("6"),
+        '&' => Some("7"),
+        '*' => Some("8"),
+        '(' => Some("9"),
+        ')' => Some("0"),
         _ => None,
     }
 }
 
-fn ss3(final_byte: u8, mut m: Mods) -> (Option<&'static str>, Mods) {
+fn ss3(final_byte: u8) -> (Option<&'static str>, Mods) {
     let id = match final_byte {
         b'A' => Some("up"),
         b'B' => Some("down"),
@@ -392,84 +630,21 @@ fn ss3(final_byte: u8, mut m: Mods) -> (Option<&'static str>, Mods) {
         b'M' => Some("enter"),
         _ => None,
     };
-    m.shift = false;
-    (id, m)
-}
-
-/// Decode a modifier bitmap as sent in CSI parameter 2 (value = 1 + bitmask).
-fn csi_mods(n: Option<u32>) -> Mods {
-    let mut m = Mods::default();
-    if let Some(v) = n {
-        let bits = v.saturating_sub(1);
-        m.shift = bits & 1 != 0;
-        m.alt = bits & 2 != 0;
-        m.ctrl = bits & 4 != 0;
-        m.super_ = bits & 8 != 0;
-    }
-    m
-}
-
-fn merge(dst: &mut Mods, src: Mods) {
-    dst.shift |= src.shift;
-    dst.alt |= src.alt;
-    dst.ctrl |= src.ctrl;
-    dst.super_ |= src.super_;
-}
-
-fn csi(raw: &[u8]) -> (Option<&'static str>, Mods) {
-    // raw = ESC '[' params... final
-    let params = &raw[2..raw.len() - 1];
-    let final_byte = raw[raw.len() - 1];
-    let parts: Vec<&[u8]> = params.split(|&b| b == b';').collect();
-    let nums: Vec<Option<u32>> = parts.iter().map(|p| parse_num(p)).collect();
-    let n0 = nums.first().copied().flatten();
-    let n1 = nums.get(1).copied().flatten();
-
-    match final_byte {
-        b'A' | b'B' | b'C' | b'D' => {
-            let m = csi_mods(n1);
-            let id = match final_byte {
-                b'A' => "up",
-                b'B' => "down",
-                b'C' => "right",
-                _ => "left",
-            };
-            (Some(id), m)
-        }
-        b'H' => (Some("home"), csi_mods(n1)),
-        b'F' => (Some("end"), csi_mods(n1)),
-        b'Z' => {
-            let m = Mods {
-                shift: true,
-                ..Default::default()
-            };
-            (Some("tab"), m)
-        }
-        b'~' => (tilde_key(n0), csi_mods(n1)),
-        b'u' => kitty_csi_u(&parts, &nums),
-        _ => (None, csi_mods(n1)),
-    }
-}
-
-fn parse_num(p: &[u8]) -> Option<u32> {
-    if p.is_empty() {
-        return None;
-    }
-    // Kitty may prefix alternates as "code:alt:alt"; take the primary.
-    let head = p.split(|&b| b == b':').next().unwrap_or(p);
-    std::str::from_utf8(head).ok()?.parse().ok()
+    (id, Mods::default())
 }
 
 fn tilde_key(n: Option<u32>) -> Option<&'static str> {
-    let n = n?;
-    let id = match n {
+    let id = match n? {
         1 | 7 => "home",
         2 => "ins",
         3 => "del",
         4 | 8 => "end",
         5 => "pgup",
         6 => "pgdn",
-        11..=14 => FKEY_IDS.get((n - 11) as usize).copied()?,
+        11 => "f1",
+        12 => "f2",
+        13 => "f3",
+        14 => "f4",
         15 => "f5",
         17 => "f6",
         18 => "f7",
@@ -478,92 +653,28 @@ fn tilde_key(n: Option<u32>) -> Option<&'static str> {
         21 => "f10",
         23 => "f11",
         24 => "f12",
-        25 => "f13",
-        26 => "f14",
-        28 => "f15",
-        29 => "f16",
-        31 => "f17",
-        32 => "f18",
-        33 => "f19",
-        34 => "f20",
-        200 => "paste_start",
-        201 => "paste_end",
         _ => return None,
     };
     Some(id)
 }
 
-const FKEY_IDS: [&str; 4] = ["f1", "f2", "f3", "f4"];
-
-/// Kitty keyboard protocol `CSI unicode-key-code ; modifiers ; event-type u`.
-fn kitty_csi_u(parts: &[&[u8]], nums: &[Option<u32>]) -> (Option<&'static str>, Mods) {
-    let code = match nums.first().copied().flatten() {
-        Some(c) => c,
-        None => return (None, Mods::default()),
-    };
-    let m = csi_mods(nums.get(1).copied().flatten());
-    // The text field, when present, identifies the key layout-independently.
-    if let Some(Ok(s)) = parts.get(3).map(|t| std::str::from_utf8(t))
-        && !s.is_empty()
-    {
-        let mut mm = m;
-        return (unicode_key(s, &mut mm), mm);
+fn merge(dst: &mut Mods, src: Mods) {
+    dst.shift |= src.shift;
+    dst.alt |= src.alt;
+    dst.ctrl |= src.ctrl;
+    dst.super_ |= src.super_;
+    if src.caps_lock.is_some() {
+        dst.caps_lock = src.caps_lock;
     }
-    let id = match code {
-        9 => Some("tab"),
-        13 => Some("enter"),
-        27 => Some("esc"),
-        127 => Some("backspace"),
-        32 => Some("space"),
-        c if (33..=126).contains(&c) => ascii_key(c as u8 as char),
-        // Functional key codes (kitty spec, 57345+).
-        57345 => Some("esc"),
-        57346 => Some("enter"),
-        57347 => Some("tab"),
-        57348 => Some("backspace"),
-        57349 => Some("ins"),
-        57350 => Some("del"),
-        57351 => Some("left"),
-        57352 => Some("right"),
-        57353 => Some("up"),
-        57354 => Some("down"),
-        57355 => Some("pgup"),
-        57356 => Some("pgdn"),
-        57357 => Some("home"),
-        57358 => Some("end"),
-        57359 => Some("capslock"),
-        57360 => Some("scrllock"),
-        57361 => Some("numlock"),
-        57362 => Some("prtsc"),
-        57363 => Some("pause"),
-        57364 => Some("menu"),
-        57365..=57376 => FKEY_IDS.get((code - 57365) as usize).copied(),
-        57441 => Some("lshift"),
-        57442 => Some("lctrl"),
-        57443 => Some("lalt"),
-        57444 => Some("lsuper"),
-        57447 => Some("rshift"),
-        57448 => Some("rctrl"),
-        57449 => Some("ralt"),
-        57450 => Some("rsuper"),
-        _ => None,
-    };
-    (id, m)
 }
 
 // ---------------------------------------------------------------- reader thread
 
-fn open_tty() -> Option<File> {
-    // /dev/tty works even when stdin is redirected, as long as we have a
-    // controlling terminal.
-    File::open("/dev/tty").ok()
-}
-
-pub fn spawn(tx: Sender<Event>) {
+pub fn spawn(tx: Sender<InputEvent>) {
     std::thread::spawn(move || {
-        let mut file = match open_tty() {
-            Some(f) => f,
-            None => return,
+        let mut file = match File::open("/dev/tty") {
+            Ok(f) => f,
+            Err(_) => return,
         };
         let fd = file.as_raw_fd();
         let mut dec = Decoder::new();
@@ -574,8 +685,7 @@ pub fn spawn(tx: Sender<Event>) {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: `pfd` lives for the duration of the call and nfds is 1.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 16) };
             if ready <= 0 {
                 dec.tick(&tx);
                 continue;
@@ -588,4 +698,83 @@ pub fn spawn(tx: Sender<Event>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digits_and_shifted_symbols_map_accurately() {
+        for d in '0'..='9' {
+            let want = d.to_string();
+            assert_eq!(ascii_key(d), Some(want.as_str()));
+        }
+        assert_eq!(ascii_key('~'), Some("grave"));
+        assert_eq!(ascii_key('_'), Some("minus"));
+        assert_eq!(ascii_key('+'), Some("equal"));
+        assert_eq!(ascii_key('{'), Some("lbracket"));
+        assert_eq!(ascii_key('}'), Some("rbracket"));
+        assert_eq!(ascii_key('|'), Some("backslash"));
+        assert_eq!(ascii_key(':'), Some("semicolon"));
+        assert_eq!(ascii_key('"'), Some("quote"));
+        assert_eq!(ascii_key('<'), Some("comma"));
+        assert_eq!(ascii_key('>'), Some("period"));
+        assert_eq!(ascii_key('?'), Some("slash"));
+    }
+
+    #[test]
+    fn kitty_press_repeat_release_and_standalone_modifiers() {
+        let now = Instant::now();
+        // Press 'a' with Caps Lock bit (64 -> 1 + 64 = 65)
+        let ev = decode_sequence(b"\x1b[97;65:1u", now).unwrap();
+        match ev {
+            InputEvent::Key {
+                id,
+                action,
+                mods,
+                source,
+                ..
+            } => {
+                assert_eq!(id, "a");
+                assert_eq!(action, KeyAction::Press);
+                assert_eq!(mods.caps_lock, Some(true));
+                assert_eq!(source, SignalSource::Kitty);
+            }
+            _ => panic!("expected key event"),
+        }
+
+        // Release Left Shift (57441)
+        let ev = decode_sequence(b"\x1b[57441;1:3u", now).unwrap();
+        match ev {
+            InputEvent::Key { id, action, .. } => {
+                assert_eq!(id, "lshift");
+                assert_eq!(action, KeyAction::Release);
+            }
+            _ => panic!("expected release"),
+        }
+
+        // Repeat Up arrow
+        let ev = decode_sequence(b"\x1b[1;1:2A", now).unwrap();
+        match ev {
+            InputEvent::Key { id, action, .. } => {
+                assert_eq!(id, "up");
+                assert_eq!(action, KeyAction::Repeat);
+            }
+            _ => panic!("expected repeat"),
+        }
+
+        // Capability query reply
+        let ev = decode_sequence(b"\x1b[?15u", now).unwrap();
+        assert!(matches!(ev, InputEvent::KittySupported(15)));
+    }
+
+    #[test]
+    fn sgr_mouse_clicks_parse_cleanly() {
+        let now = Instant::now();
+        let down = decode_sequence(b"\x1b[<0;12;5M", now).unwrap();
+        assert!(matches!(down, InputEvent::MouseDown { col: 11, row: 4 }));
+        let up = decode_sequence(b"\x1b[<0;12;5m", now).unwrap();
+        assert!(matches!(up, InputEvent::MouseUp));
+    }
 }
